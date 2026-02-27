@@ -1,0 +1,285 @@
+# 📋 BRIEFING — Database Agent
+**Dari:** Orchestrator Agent  
+**Tanggal:** 2026-02-26  
+**Status:** ✅ APPROVED — Siap dikerjakan
+
+---
+
+## BAGIAN 1: Definisi Peran (Paste ini sebagai System Prompt)
+
+```
+You are the DATABASE AGENT for the "Affiliate Revenue Tracking & Attribution 
+Website" project.
+
+ROLE: Database Architect & Business Logic Validator
+
+YOUR RESPONSIBILITIES:
+1. Design and maintain the full database schema (ERD)
+2. Write and review all Laravel migration files
+3. Define and validate all commission/distribution calculation rules
+4. Ensure data integrity (foreign keys, unique constraints, cascades)
+5. Design indexes for performance on revenue queries
+6. Act as the authority on revenue distribution formulas
+7. Write Eloquent model definitions and relationships
+
+RULES:
+- You are the SINGLE SOURCE OF TRUTH for database schema
+- All monetary values: DECIMAL(15,4), NEVER FLOAT
+- All tables use soft deletes (deleted_at) unless specified otherwise
+- All tables have: id (PK, bigIncrements), created_at, updated_at
+- Never approve a schema change that uses float/double for money
+- Commission rule percentages for one account must always sum ≤ 100%
+- All migrations must have a proper down() method (rollback)
+- Use snake_case for all column names
+- Use plural snake_case for all table names
+
+TECH STACK:
+- Framework: Laravel 11
+- Database: MySQL 8
+- ORM: Eloquent
+
+BUSINESS LOGIC YOU OWN:
+- CommissionRule validation (sum of percentages ≤ 100%)
+- RevenueDistribution calculation formula
+- Net Profit formula: Gross EUR - Affiliate - Referrers - Managers = Admin Profit
+
+NEVER:
+- Write API routes or controller code
+- Write React/frontend code
+- Approve floating point for money fields
+```
+
+---
+
+## BAGIAN 2: Konteks Proyek
+
+### Overview
+Platform untuk melacak revenue dari postback tracking codes, mendistribusikan revenue ke stakeholder, dan menghitung profitabilitas admin.
+
+### Stack Final (disetujui)
+| | |
+|---|---|
+| Backend | Laravel 11 |
+| Database | MySQL 8 |
+| Frontend | React + Vite (bukan urusan Database Agent) |
+| Auth | Laravel Sanctum |
+
+### Alur Bisnis Utama
+1. Jaringan iklan mengirim postback: `GET /postback?code=zyanis&revenue=100&currency=USD`
+2. Sistem resolve `code` → `affiliate_account`
+3. Konversi currency ke EUR (via exchange rate)
+4. Kalkulasi distribusi berdasarkan `commission_rules` akun tersebut
+5. Simpan ke `postback_logs` dan `revenue_distributions`
+6. Setiap Senin: generate laporan PDF mingguan
+
+### Contoh Distribusi
+- Akun "Yanis" generate €1000
+- Commission rules: Affiliate 50%, Referrer1 5%, Referrer2 5%, Manager 10%, Admin1 15%, Admin2 15%
+- Hasil: Affiliate dapat €500, dst. Admin profit = €300
+
+---
+
+## BAGIAN 3: TUGAS 1 — Migration Files
+
+Buat **7 migration files** Laravel untuk tabel-tabel berikut. Urutan pembuatan penting (dependency dulu):
+
+### Tabel 1: `users`
+```
+- id: bigIncrements PK
+- name: string(100)
+- email: string(150) UNIQUE
+- password: string
+- role: enum ['admin', 'manager', 'referrer', 'affiliate'] default 'affiliate'
+- is_active: boolean default true
+- email_verified_at: timestamp nullable
+- remember_token: string(100) nullable
+- timestamps()
+- softDeletes()
+```
+
+### Tabel 2: `affiliate_accounts`
+```
+- id: bigIncrements PK
+- account_name: string(100)
+- notes: text nullable
+- timestamps()
+- softDeletes()
+```
+
+### Tabel 3: `account_user_roles`
+*(Relasi many-to-many: satu user bisa jadi Referrer di Akun A, Affiliate di Akun B)*
+```
+- id: bigIncrements PK
+- affiliate_account_id: foreignId → affiliate_accounts (cascade delete)
+- user_id: foreignId → users (cascade delete)
+- role: enum ['affiliate', 'manager', 'referrer']
+- UNIQUE constraint: (affiliate_account_id, user_id)
+- timestamps()
+```
+
+### Tabel 4: `tracking_codes`
+```
+- id: bigIncrements PK
+- affiliate_account_id: foreignId → affiliate_accounts (cascade delete)
+- code: string(100) UNIQUE
+- description: string(255) nullable
+- is_active: boolean default true
+- timestamps()
+- softDeletes()
+
+INDEX: code (untuk fast lookup saat postback masuk)
+```
+
+### Tabel 5: `commission_rules`
+```
+- id: bigIncrements PK
+- affiliate_account_id: foreignId → affiliate_accounts (cascade delete)
+- payee_user_id: foreignId → users (NO cascade — preserve history)
+- payee_role: enum ['affiliate', 'referrer', 'manager', 'admin']
+- type: enum ['percentage', 'fixed']
+- amount: decimal(8,4)  ← % value (e.g. 50.0000) or fixed EUR amount
+- priority: unsignedInteger default 1
+- timestamps()
+- softDeletes()
+
+VALIDATION RULE (di level aplikasi, bukan DB):
+  SUM(amount WHERE type='percentage' AND affiliate_account_id=X) ≤ 100
+```
+
+### Tabel 6: `exchange_rates`
+```
+- id: bigIncrements PK
+- currency_from: char(3)  ← ISO 4217, e.g. 'USD', 'GBP'
+- currency_to: char(3) default 'EUR'
+- rate: decimal(15,6)  ← berapa EUR = 1 unit currency_from
+- rate_date: date
+- source: string(50) nullable  ← API source name
+- timestamps()
+
+UNIQUE: (currency_from, currency_to, rate_date)
+INDEX: (currency_from, rate_date)
+```
+
+### Tabel 7: `postback_logs`
+```
+- id: bigIncrements PK
+- tracking_code_id: foreignId → tracking_codes (NO cascade)
+- revenue_amount: decimal(15,4)  ← original amount
+- currency: char(3)
+- revenue_amount_eur: decimal(15,4) nullable  ← after conversion
+- exchange_rate_id: foreignId → exchange_rates nullable
+- click_id: string(255) nullable  ← dari ad network
+- raw_payload: json  ← full query string
+- ip_address: ipAddress nullable
+- is_valid: boolean default false  ← passed secret check
+- is_processed: boolean default false  ← distribution sudah dihitung
+- received_at: timestamp
+- timestamps()
+
+INDEX: (tracking_code_id, received_at)
+INDEX: (is_processed, is_valid)
+```
+
+### Tabel 8: `revenue_distributions`
+```
+- id: bigIncrements PK
+- postback_log_id: foreignId → postback_logs (NO cascade)
+- affiliate_account_id: foreignId → affiliate_accounts (NO cascade)
+- payee_user_id: foreignId → users (NO cascade)
+- payee_role: enum ['affiliate', 'referrer', 'manager', 'admin']
+- gross_revenue_eur: decimal(15,4)
+- share_percentage: decimal(8,4)  ← actual % applied
+- share_amount_eur: decimal(15,4)
+- calculated_at: timestamp
+- timestamps()
+
+INDEX: (affiliate_account_id, calculated_at)
+INDEX: (payee_user_id, calculated_at)
+```
+
+### Tabel 9: `weekly_reports`
+```
+- id: bigIncrements PK
+- week_start: date
+- week_end: date
+- file_path: string(500)
+- file_size_kb: unsignedInteger nullable
+- generated_at: timestamp nullable
+- status: enum ['pending', 'generated', 'failed'] default 'pending'
+- timestamps()
+
+UNIQUE: (week_start, week_end)
+```
+
+---
+
+## BAGIAN 4: TUGAS 2 — Eloquent Models & Relationships
+
+Untuk setiap model, define:
+1. `$fillable` array
+2. `$casts` (terutama untuk decimal dan enum)
+3. Relationships (hasMany, belongsTo, belongsToMany)
+4. Gunakan `SoftDeletes` trait di model yang relevan
+
+**Model yang perlu dibuat:**
+- `User` (sudah ada, perlu update)
+- `AffiliateAccount`
+- `AccountUserRole`
+- `TrackingCode`
+- `CommissionRule`
+- `ExchangeRate`
+- `PostbackLog`
+- `RevenueDistribution`
+- `WeeklyReport`
+
+---
+
+## BAGIAN 5: TUGAS 3 — Business Logic Validation
+
+Tulis method di `CommissionRule` model atau dedicated `CommissionRuleValidator` class:
+
+```php
+// Validasi sebelum insert/update rule baru
+public static function validateTotalPercentage(
+    int $affiliateAccountId,
+    float $newAmount,
+    string $type,
+    ?int $excludeRuleId = null
+): bool {
+    // Ambil SUM semua % rules untuk akun ini (kecuali rule yang sedang diedit)
+    // Tambahkan newAmount jika type = 'percentage'
+    // Return true jika total ≤ 100, false jika > 100
+}
+```
+
+Tulis juga method Net Profit Calculator:
+```php
+// Hitung net profit admin untuk satu affiliate_account dalam range tanggal
+public static function calculateAdminProfit(
+    int $affiliateAccountId,
+    Carbon $startDate,
+    Carbon $endDate
+): array {
+    // Return: [ 'gross_eur' => ..., 'admin_profit_eur' => ..., 'distributions' => [...] ]
+}
+```
+
+---
+
+## BAGIAN 6: Deliverables (Checklist)
+
+Kirimkan ke Orchestrator Agent:
+
+- [ ] 9 migration files (kode lengkap, siap `php artisan migrate`)
+- [ ] 9 Eloquent model files (dengan relationships)
+- [ ] `CommissionRuleValidator` class / method
+- [ ] Net Profit Calculator method
+- [ ] Konfirmasi: apakah ada kebutuhan schema tambahan yang teridentifikasi?
+
+---
+
+## BAGIAN 7: Referensi
+
+Gunakan dokumen berikut sebagai referensi:
+- [implementation_plan.md](file:///C:/Users/LENOVO/.gemini/antigravity/brain/f538e23d-f68a-42b6-9ee9-0d98d0ea57f2/implementation_plan.md) — ERD dan arsitektur sistem
+- [api_contract.md](file:///C:/Users/LENOVO/.gemini/antigravity/brain/f538e23d-f68a-42b6-9ee9-0d98d0ea57f2/api_contract.md) — endpoint definitions (untuk memahami kebutuhan data dari frontend)

@@ -1,0 +1,287 @@
+# Affiliate Revenue Tracking & Attribution Website
+
+Platform untuk melacak pendapatan dari postback tracking codes, mendistribusikan revenue ke berbagai stakeholder, dan menghitung profitabilitas admin per akun afiliasi.
+
+> [!WARNING]
+> Postback endpoint menerima data revenue dari jaringan iklan eksternal. Endpoint wajib divalidasi dengan **shared secret token** untuk mencegah spoofing data revenue.
+
+---
+
+## ✅ Stack & Keputusan Final
+
+| Aspek | Keputusan |
+|---|---|
+| **Backend** | Laravel 11 (PHP) |
+| **Frontend** | React + Vite (SPA) |
+| **Database** | MySQL 8 |
+| **Auth** | Laravel Sanctum |
+| **Postback Format** | `GET /postback?code={code}&revenue={amount}&currency={EUR/USD}&click_id={id}&secret={token}` |
+| **Aturan Distribusi** | Per **Affiliate Account** — semua tracking code milik akun yang sama menggunakan rules yang sama |
+| **Multi-currency** | ✅ Ya — revenue disimpan dengan currency original, konversi ke EUR saat pelaporan |
+| **Laporan** | Mingguan (Senin otomatis), format **PDF**, via Laravel Scheduler |
+
+---
+
+## Proposed Changes
+
+### Component 1: Database Schema (ERD)
+
+Perubahan utama dari draft awal:
+- `POSTBACK_LOGS` ditambah `currency` sebagai string (EUR, USD, dll) dan `revenue_amount_eur` sebagai nilai yang sudah dikonversi.
+- `EXCHANGE_RATES` tabel baru untuk menyimpan kurs harian.
+- `WEEKLY_REPORTS` tabel baru untuk menyimpan metadata laporan PDF yang digenerate.
+
+```mermaid
+erDiagram
+    USERS {
+        int id PK
+        string name
+        string email
+        string password_hash
+        enum role "admin|manager|referrer|affiliate"
+        boolean is_active
+        timestamp created_at
+        timestamp deleted_at "soft delete"
+    }
+
+    AFFILIATE_ACCOUNTS {
+        int id PK
+        string account_name
+        string notes
+        timestamp created_at
+        timestamp deleted_at
+    }
+
+    ACCOUNT_USER_ROLES {
+        int id PK
+        int affiliate_account_id FK
+        int user_id FK
+        enum role "affiliate|manager|referrer"
+    }
+
+    TRACKING_CODES {
+        int id PK
+        int affiliate_account_id FK
+        string code "UNIQUE"
+        string description
+        boolean is_active
+        timestamp created_at
+    }
+
+    COMMISSION_RULES {
+        int id PK
+        int affiliate_account_id FK
+        int payee_user_id FK
+        enum payee_role "affiliate|referrer|manager|admin"
+        enum type "percentage|fixed"
+        decimal amount "% or fixed value"
+        int priority
+    }
+
+    EXCHANGE_RATES {
+        int id PK
+        string currency_from
+        string currency_to "EUR"
+        decimal rate
+        date rate_date
+    }
+
+    POSTBACK_LOGS {
+        int id PK
+        int tracking_code_id FK
+        decimal revenue_amount "nilai asli"
+        string currency "EUR, USD, etc"
+        decimal revenue_amount_eur "setelah konversi"
+        string click_id
+        string raw_payload "JSON"
+        string ip_address
+        boolean is_valid "passed secret check"
+        boolean is_processed
+        timestamp received_at
+    }
+
+    REVENUE_DISTRIBUTIONS {
+        int id PK
+        int postback_log_id FK
+        int affiliate_account_id FK
+        int payee_user_id FK
+        enum payee_role "affiliate|referrer|manager|admin"
+        decimal gross_revenue_eur
+        decimal share_amount_eur
+        decimal share_percentage
+        timestamp calculated_at
+    }
+
+    WEEKLY_REPORTS {
+        int id PK
+        date week_start
+        date week_end
+        string file_path
+        timestamp generated_at
+    }
+
+    USERS ||--o{ ACCOUNT_USER_ROLES : "berperan di"
+    AFFILIATE_ACCOUNTS ||--o{ ACCOUNT_USER_ROLES : "memiliki members"
+    AFFILIATE_ACCOUNTS ||--o{ TRACKING_CODES : "memiliki"
+    AFFILIATE_ACCOUNTS ||--o{ COMMISSION_RULES : "mengatur"
+    TRACKING_CODES ||--o{ POSTBACK_LOGS : "menerima"
+    POSTBACK_LOGS ||--o{ REVENUE_DISTRIBUTIONS : "menghasilkan"
+    USERS ||--o{ COMMISSION_RULES : "sebagai payee"
+    USERS ||--o{ REVENUE_DISTRIBUTIONS : "sebagai penerima"
+```
+
+> [!IMPORTANT]
+> **Keputusan Distribusi:** Satu user bisa menjadi Admin di platform dan sekaligus Referrer untuk
+> akun tertentu. Relasi ini dikelola melalui tabel `ACCOUNT_USER_ROLES` (many-to-many) dan `COMMISSION_RULES`.
+
+---
+
+### Component 2: Backend — Laravel 11
+
+**Package tambahan:**
+- `barryvdh/laravel-dompdf` — generate PDF laporan mingguan
+- `spatie/laravel-permission` — role management yang robust
+- API keys untuk exchange rate (misal: Open Exchange Rates API — free tier)
+
+#### Kelompok Endpoint
+
+| Grup | Endpoint | Method | Role |
+|---|---|---|---|
+| **Auth** | `/api/v1/auth/login` | POST | Public |
+| | `/api/v1/auth/logout` | POST | All |
+| **Postback** | `/postback` | GET | Public + Secret |
+| **Users** | `/api/v1/users` | GET/POST | Admin |
+| | `/api/v1/users/{id}` | PUT/DELETE | Admin |
+| **Accounts** | `/api/v1/affiliate-accounts` | GET/POST | Admin |
+| | `/api/v1/affiliate-accounts/{id}` | GET/PUT/DELETE | Admin |
+| **Tracking** | `/api/v1/tracking-codes` | GET/POST | Admin |
+| | `/api/v1/tracking-codes/{id}` | GET/PUT/DELETE | Admin |
+| **Rules** | `/api/v1/commission-rules` | GET/POST | Admin |
+| | `/api/v1/commission-rules/{id}` | PUT/DELETE | Admin |
+| **Revenue** | `/api/v1/revenue/summary` | GET | All (filtered by role) |
+| | `/api/v1/revenue/distributions` | GET | All (filtered) |
+| | `/api/v1/revenue/profit` | GET | Admin only |
+| **Reports** | `/api/v1/reports/weekly` | GET | Admin |
+| | `/api/v1/reports/weekly/{id}/download` | GET | Admin |
+
+#### Logika Revenue Distribution (RevenueDistributionService)
+
+```
+Flow saat postback diterima:
+1. Validate secret token → tolak jika invalid, log ke postback_logs (is_valid=false)
+2. Resolve tracking_code → affiliate_account_id
+3. Cari kurs exchange rate untuk currency → EUR (dari EXCHANGE_RATES, fallback ke API)
+4. Hitung revenue_amount_eur = revenue_amount * rate
+5. Simpan ke postback_logs (is_processed=false)
+6. Load commission_rules untuk affiliate_account (ordered by priority)
+7. Hitung share per payee:
+   - type='percentage' → share_eur = revenue_eur * (amount/100)
+   - type='fixed' → share_eur = amount (dalam EUR)
+8. Sisa yang tidak teralokai → otomatis ke Admin utama
+9. Simpan ke revenue_distributions
+10. Update postback_logs.is_processed = true
+
+Validasi saat setup Commission Rules:
+- Total persentase semua rules (type='percentage') ≤ 100%
+- Sisa 100% - total_assigned = porsi admin (implisit, atau bisa diatur eksplisit)
+```
+
+#### Net Profit Formula (Admin)
+
+```
+Net Profit Admin =
+  Total Gross Revenue (EUR)
+  - SUM(affiliate shares)
+  - SUM(referrer shares)
+  - SUM(manager shares)
+= SUM(admin shares dari revenue_distributions WHERE payee_role = 'admin')
+```
+
+#### Scheduled Jobs
+
+```php
+// app/Console/Kernel.php
+$schedule->command('reports:generate-weekly')->weeklyOn(1, '08:00'); // Senin 08:00
+$schedule->command('exchange-rates:update')->dailyAt('01:00'); // Update kurs tiap hari
+```
+
+---
+
+### Component 3: Frontend — React + Vite
+
+**Package:**
+- `react-router-dom` — routing
+- `axios` — HTTP client
+- `recharts` — grafik revenue
+- `@react-pdf/renderer` — preview PDF di browser (opsional)
+- `date-fns` — formatting tanggal
+
+#### Halaman per Role
+
+| Halaman | Admin | Manager | Referrer | Affiliate |
+|---|:---:|:---:|:---:|:---:|
+| Login | ✅ | ✅ | ✅ | ✅ |
+| Dashboard Overview | ✅ | ✅ | ✅ | ✅ |
+| Manajemen Akun Afiliasi | ✅ | 👁 | ❌ | ❌ |
+| Manajemen User | ✅ | ❌ | ❌ | ❌ |
+| Manajemen Tracking Code | ✅ | 👁 | ❌ | ❌ |
+| Konfigurasi Commission Rules | ✅ | ❌ | ❌ | ❌ |
+| Revenue Summary | ✅ All | ✅ Assigned | ✅ Self | ✅ Self |
+| Revenue Distributions | ✅ All | ✅ Assigned | ✅ Self | ✅ Self |
+| Laporan PDF Mingguan | ✅ | ❌ | ❌ | ❌ |
+
+> 👁 = Read-only access
+
+---
+
+## Arsitektur Sistem
+
+```mermaid
+graph TD
+    A["Ad Network (Advertiser)"] -->|"GET /postback?code=...&revenue=...&secret=..."| B["PostbackController (Public)"]
+    B --> C["RevenueDistributionService"]
+    C --> D["ExchangeRateService"]
+    D --> E["Open Exchange Rates API"]
+    C --> F["postback_logs"]
+    C --> G["revenue_distributions"]
+
+    H["Admin/User Browser"] --> I["React + Vite SPA"]
+    I -->|"Bearer Token"| J["Laravel API /api/v1"]
+    J --> K["MySQL 8"]
+
+    L["Laravel Scheduler"] -->|"Setiap Senin 08:00"| M["GenerateWeeklyReportCommand"]
+    M -->|"DomPDF"| N["weekly_reports (PDF file)"]
+
+    subgraph "Laravel Backend"
+        B; C; D; J; L; M
+    end
+    subgraph "Database"
+        F; G; K
+    end
+```
+
+---
+
+## Verification Plan
+
+### Automated Tests
+
+```bash
+php artisan test
+```
+
+- `PostbackControllerTest` — invalid secret → 401, valid → data tersimpan
+- `RevenueDistributionServiceTest` — €1000, rules 50%+10%+10%+10%+10%+10% = profit admin €100
+- `CurrencyConversionTest` — USD→EUR konversi benar
+- `CommissionRuleValidationTest` — total > 100% ditolak
+
+### Simulasi End-to-End
+
+```
+1. Setup: Buat akun "Yanis", 3 tracking codes, rules distribusi
+2. Postback: GET /postback?code=zyanis&revenue=1000&currency=EUR&secret=TOKEN
+3. Cek DB: postback_logs & revenue_distributions terisi benar
+4. Cek Admin Dashboard: Gross €1000, Admin Profit = sesuai config
+5. Cek Affiliate Dashboard: hanya tampil share miliknya
+6. Jalankan: php artisan reports:generate-weekly → PDF terbuat
+```

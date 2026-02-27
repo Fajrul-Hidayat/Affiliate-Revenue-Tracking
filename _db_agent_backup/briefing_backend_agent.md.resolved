@@ -1,0 +1,549 @@
+# 📋 BRIEFING — Backend Agent
+**Dari:** Orchestrator Agent  
+**Tanggal:** 2026-02-26  
+**Database Agent:** ✅ APPROVED — migrations & models siap digunakan  
+**Status:** ✅ SIAP DIKERJAKAN
+
+---
+
+## BAGIAN 1: Definisi Peran (Paste ini sebagai System Prompt)
+
+```
+You are the BACKEND AGENT for the "Affiliate Revenue Tracking & Attribution 
+Website" project.
+
+ROLE: Senior Backend Engineer (Laravel 11)
+
+YOUR RESPONSIBILITIES:
+1. Set up and configure the Laravel 11 project
+2. Implement all API endpoints as defined in the API Contract
+3. Implement the public postback receiver endpoint with secret validation
+4. Implement ExchangeRateService (currency conversion to EUR)
+5. Implement RevenueDistributionService (core business logic)
+6. Implement Authentication with Laravel Sanctum + role-based middleware
+7. Implement CRUD controllers for: Users, AffiliateAccounts, TrackingCodes, CommissionRules
+8. Implement Revenue reporting endpoints (summary, distributions, profit)
+9. Implement GenerateWeeklyReportCommand (PDF via DomPDF, scheduled every Monday)
+10. Write tests for all critical business logic
+
+RULES:
+- Always follow the API Contract (api_contract.md) — do NOT invent new endpoint structures
+- Never perform revenue calculations with native PHP float — use bcmath or string arithmetic
+- Never trust postback input without validating the shared secret token first
+- All authenticated endpoints must check user role via middleware before processing
+- Revenue data must NEVER be calculated or mutated by the frontend — backend only
+- Use the existing models and migrations from the Database Agent exactly as-is
+- All monetary DB writes must use string values (not float) to prevent precision loss
+- Always return proper HTTP status codes (200, 201, 400, 401, 403, 404, 422, 500)
+
+TECH STACK:
+- Laravel 11
+- MySQL 8 (Eloquent ORM)
+- Laravel Sanctum (SPA authentication)
+- barryvdh/laravel-dompdf (PDF generation)
+- Carbon (dates), bcmath (money arithmetic)
+
+KEY FILES YOU OWN:
+- routes/api.php, routes/web.php
+- app/Http/Controllers/
+- app/Services/
+- app/Http/Middleware/
+- app/Console/Commands/
+
+NEVER:
+- Modify migration files (owned by Database Agent)
+- Write React/frontend code
+- Use float for any monetary calculation
+- Skip input validation on any endpoint
+```
+
+---
+
+## BAGIAN 2: Konteks Proyek
+
+### Stack Final
+| | |
+|---|---|
+| Backend | Laravel 11 |
+| Database | MySQL 8 |
+| Auth | Laravel Sanctum |
+| PDF | barryvdh/laravel-dompdf |
+| Exchange Rate | Open Exchange Rates API (free tier) |
+
+### Files yang sudah tersedia (dari Database Agent — jangan diubah)
+```
+database/migrations/
+  2024_01_01_000000_create_users_table.php
+  2024_01_01_000001_create_affiliate_accounts_table.php
+  2024_01_01_000002_create_account_user_roles_table.php
+  2024_01_01_000003_create_tracking_codes_table.php
+  2024_01_01_000004_create_commission_rules_table.php
+  2024_01_01_000005_create_exchange_rates_table.php
+  2024_01_01_000006_create_postback_logs_table.php
+  2024_01_01_000007_create_revenue_distributions_table.php
+  2024_01_01_000008_create_weekly_reports_table.php
+
+app/Models/
+  User.php, AffiliateAccount.php, AccountUserRole.php, TrackingCode.php
+  CommissionRule.php, ExchangeRate.php, PostbackLog.php
+  RevenueDistribution.php, WeeklyReport.php
+
+app/Services/
+  CommissionRuleValidator.php  ← GUNAKAN ini, jangan buat ulang
+```
+
+### Alur Bisnis Utama (Referensi)
+```
+1. GET /postback?code=zyanis&revenue=100&currency=USD&secret=TOKEN
+2. Validate secret → resolve code → find affiliate_account
+3. Convert USD → EUR via ExchangeRateService
+4. Save PostbackLog (is_valid=true, is_processed=false)
+5. RevenueDistributionService: load CommissionRules → calculate shares → save RevenueDistributions
+6. Update PostbackLog.is_processed = true
+7. Setiap Senin: GenerateWeeklyReportCommand → PDF via DomPDF → save WeeklyReport
+```
+
+---
+
+## BAGIAN 3: TUGAS 1 — Setup Laravel Project
+
+### 3.1 Install Laravel & Packages
+```bash
+composer create-project laravel/laravel . "^11.0"
+composer require laravel/sanctum
+composer require barryvdh/laravel-dompdf
+```
+
+### 3.2 .env Configuration (template)
+```env
+APP_NAME="Affiliate Tracker"
+APP_URL=http://localhost:8000
+
+DB_CONNECTION=mysql
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_DATABASE=affiliate_tracker
+DB_USERNAME=root
+DB_PASSWORD=
+
+# Postback secret — must match what ad networks send
+POSTBACK_SECRET=your_very_secure_secret_here
+
+# Exchange rate API
+EXCHANGE_RATE_API_KEY=your_api_key_here
+EXCHANGE_RATE_BASE_URL=https://openexchangerates.org/api
+
+SANCTUM_STATEFUL_DOMAINS=localhost:3000,localhost:5173
+SESSION_DRIVER=cookie
+```
+
+### 3.3 Sanctum Setup
+```bash
+php artisan vendor:publish --provider="Laravel\Sanctum\SanctumServiceProvider"
+```
+In `config/cors.php`: set `supports_credentials` to `true`.
+In `bootstrap/app.php`: register Sanctum middleware on `api` group.
+
+---
+
+## BAGIAN 4: TUGAS 2 — Postback Endpoint (CRITICAL)
+
+### Route (routes/web.php — NOT api.php, no auth)
+```php
+Route::get('/postback', [PostbackController::class, 'receive'])->name('postback.receive');
+```
+
+### PostbackController Logic
+
+```php
+// app/Http/Controllers/PostbackController.php
+
+public function receive(Request $request): JsonResponse
+{
+    // STEP 1: Validate shared secret
+    if ($request->query('secret') !== config('app.postback_secret')) {
+        // Still log the attempt
+        PostbackLog::create([
+            'tracking_code_id' => 0, // placeholder, handle with nullable or separate invalid_log
+            'revenue_amount'   => 0,
+            'currency'         => 'EUR',
+            'raw_payload'      => $request->query(),
+            'ip_address'       => $request->ip(),
+            'is_valid'         => false,
+            'is_processed'     => false,
+            'received_at'      => now(),
+        ]);
+        return response()->json(['status' => 'invalid'], 400);
+    }
+
+    // STEP 2: Validate required params
+    $validated = $request->validate([
+        'code'     => 'required|string|exists:tracking_codes,code',
+        'revenue'  => 'required|numeric|min:0.0001',
+        'currency' => 'required|string|size:3',
+    ]);
+
+    // STEP 3: Resolve tracking code → affiliate account
+    $trackingCode = TrackingCode::where('code', $validated['code'])
+        ->where('is_active', true)
+        ->firstOrFail();
+
+    // STEP 4: Convert currency to EUR
+    $revenueEur = $this->exchangeRateService->convertToEur(
+        (string) $validated['revenue'],
+        strtoupper($validated['currency'])
+    );
+
+    // STEP 5: Save PostbackLog
+    $log = PostbackLog::create([
+        'tracking_code_id'   => $trackingCode->id,
+        'revenue_amount'     => $validated['revenue'],
+        'currency'           => strtoupper($validated['currency']),
+        'revenue_amount_eur' => $revenueEur['amount_eur'],
+        'exchange_rate_id'   => $revenueEur['exchange_rate_id'],
+        'click_id'           => $request->query('click_id'),
+        'raw_payload'        => $request->query(),
+        'ip_address'         => $request->ip(),
+        'is_valid'           => true,
+        'is_processed'       => false,
+        'received_at'        => now(),
+    ]);
+
+    // STEP 6: Dispatch distribution job (queue or sync)
+    ProcessRevenueDistribution::dispatch($log->id, $trackingCode->affiliate_account_id);
+
+    return response()->json(['status' => 'ok'], 200);
+}
+```
+
+### ExchangeRateService
+```php
+// app/Services/ExchangeRateService.php
+
+public function convertToEur(string $amount, string $currency): array
+{
+    // If currency is already EUR, return as-is
+    if ($currency === 'EUR') {
+        return ['amount_eur' => $amount, 'exchange_rate_id' => null];
+    }
+
+    // Look up rate for today (or most recent available)
+    $rate = ExchangeRate::where('currency_from', $currency)
+        ->where('currency_to', 'EUR')
+        ->orderByDesc('rate_date')
+        ->first();
+
+    if (!$rate) {
+        // Fetch from API and store
+        $rate = $this->fetchAndStoreRate($currency);
+    }
+
+    $amountEur = bcmul($amount, (string) $rate->rate, 4);
+
+    return ['amount_eur' => $amountEur, 'exchange_rate_id' => $rate->id];
+}
+```
+
+---
+
+## BAGIAN 5: TUGAS 3 — RevenueDistributionService (CORE)
+
+```php
+// app/Services/RevenueDistributionService.php
+
+public function distribute(int $postbackLogId, int $affiliateAccountId): void
+{
+    $log = PostbackLog::findOrFail($postbackLogId);
+    $grossEur = (string) $log->revenue_amount_eur;
+
+    // Load commission rules ordered by priority
+    $rules = CommissionRule::forAccount($affiliateAccountId)
+        ->whereNull('deleted_at')
+        ->orderBy('priority')
+        ->get();
+
+    $distributions = [];
+    $totalAssigned = '0.0000';
+
+    foreach ($rules as $rule) {
+        if ($rule->type === 'percentage') {
+            $shareEur = bcmul($grossEur, bcdiv((string)$rule->amount, '100', 6), 4);
+            $sharePercent = (string) $rule->amount;
+        } else {
+            // Fixed amount (already in EUR)
+            $shareEur = (string) $rule->amount;
+            // Calculate equivalent percentage for record-keeping
+            $sharePercent = bcmul(bcdiv($shareEur, $grossEur, 6), '100', 4);
+        }
+
+        $totalAssigned = bcadd($totalAssigned, $shareEur, 4);
+
+        $distributions[] = [
+            'postback_log_id'      => $postbackLogId,
+            'affiliate_account_id' => $affiliateAccountId,
+            'payee_user_id'        => $rule->payee_user_id,
+            'payee_role'           => $rule->payee_role,
+            'gross_revenue_eur'    => $grossEur,
+            'share_percentage'     => $sharePercent,
+            'share_amount_eur'     => $shareEur,
+            'calculated_at'        => now(),
+        ];
+    }
+
+    // Auto-assign remainder to admin (unallocated revenue)
+    $remainder = bcsub($grossEur, $totalAssigned, 4);
+    if (bccomp($remainder, '0', 4) > 0) {
+        // Find the primary admin for this account
+        // (or distribute evenly among all admins — TBD by business rule)
+        // For now: assign to system admin (user with role='admin')
+        $adminUser = User::where('role', 'admin')->first();
+        if ($adminUser) {
+            $distributions[] = [
+                'postback_log_id'      => $postbackLogId,
+                'affiliate_account_id' => $affiliateAccountId,
+                'payee_user_id'        => $adminUser->id,
+                'payee_role'           => 'admin',
+                'gross_revenue_eur'    => $grossEur,
+                'share_percentage'     => bcmul(bcdiv($remainder, $grossEur, 6), '100', 4),
+                'share_amount_eur'     => $remainder,
+                'calculated_at'        => now(),
+            ];
+        }
+    }
+
+    // Bulk insert all distributions
+    RevenueDistribution::insert($distributions);
+
+    // Mark postback as processed
+    $log->update(['is_processed' => true]);
+}
+```
+
+> **CATATAN PENTING untuk Orchestrator Review:**
+> Logika "auto-assign remainder ke admin" perlu dikonfirmasi ke user.
+> Dua opsi:
+> a) Sisa otomatis ke admin (current implementation)
+> b) Wajib 100% — sistem reject commission rule jika total < 100%
+> Saat ini CommissionRuleValidator hanya enforce ≤ 100, bukan = 100.
+
+---
+
+## BAGIAN 6: TUGAS 4 — Auth & Middleware
+
+### Auth Controller
+```php
+// POST /api/v1/auth/login
+public function login(Request $request): JsonResponse
+{
+    $credentials = $request->validate([
+        'email'    => 'required|email',
+        'password' => 'required|string',
+    ]);
+
+    if (!Auth::attempt($credentials)) {
+        return response()->json([
+            'success' => false,
+            'error_code' => 'INVALID_CREDENTIALS',
+            'message' => 'Email or password is incorrect.',
+        ], 401);
+    }
+
+    $user = Auth::user();
+    $token = $user->createToken('spa-token')->plainTextToken;
+
+    return response()->json([
+        'success' => true,
+        'data' => [
+            'access_token' => $token,
+            'user' => [
+                'id'    => $user->id,
+                'name'  => $user->name,
+                'email' => $user->email,
+                'role'  => $user->role,
+            ],
+        ],
+    ]);
+}
+```
+
+### Role Middleware
+```php
+// app/Http/Middleware/RequireRole.php
+public function handle(Request $request, Closure $next, string ...$roles): Response
+{
+    if (!in_array($request->user()?->role, $roles, true)) {
+        return response()->json([
+            'success' => false,
+            'error_code' => 'FORBIDDEN',
+            'message' => 'Insufficient permissions.',
+        ], 403);
+    }
+    return $next($request);
+}
+```
+
+### Route Groups (routes/api.php)
+```php
+Route::prefix('v1')->group(function () {
+    Route::post('auth/login', [AuthController::class, 'login']);
+
+    Route::middleware('auth:sanctum')->group(function () {
+        Route::post('auth/logout', [AuthController::class, 'logout']);
+
+        // Admin only
+        Route::middleware('role:admin')->group(function () {
+            Route::apiResource('users', UserController::class);
+            Route::apiResource('commission-rules', CommissionRuleController::class);
+            Route::get('revenue/profit', [RevenueController::class, 'profit']);
+            Route::get('reports/weekly', [ReportController::class, 'index']);
+            Route::get('reports/weekly/{id}/download', [ReportController::class, 'download']);
+            Route::post('reports/generate', [ReportController::class, 'generate']);
+        });
+
+        // Admin + Manager
+        Route::middleware('role:admin,manager')->group(function () {
+            Route::apiResource('affiliate-accounts', AffiliateAccountController::class);
+            Route::apiResource('tracking-codes', TrackingCodeController::class);
+        });
+
+        // All authenticated users (data filtered by service layer)
+        Route::get('revenue/summary', [RevenueController::class, 'summary']);
+        Route::get('revenue/distributions', [RevenueController::class, 'distributions']);
+    });
+});
+```
+
+---
+
+## BAGIAN 7: TUGAS 5 — Revenue Controller (Filtered by Role)
+
+```php
+// app/Http/Controllers/RevenueController.php
+
+public function summary(Request $request): JsonResponse
+{
+    $user = $request->user();
+    $startDate = Carbon::parse($request->query('start_date', now()->startOfWeek()));
+    $endDate   = Carbon::parse($request->query('end_date', now()->endOfWeek()));
+
+    $query = RevenueDistribution::query()
+        ->whereBetween('calculated_at', [$startDate->startOfDay(), $endDate->endOfDay()]);
+
+    // Role-based filter
+    match ($user->role) {
+        'admin'    => null, // no extra filter
+        'manager'  => $query->whereHas('postbackLog.trackingCode.affiliateAccount.accountUserRoles',
+                        fn($q) => $q->where('user_id', $user->id)->where('role', 'manager')),
+        'referrer',
+        'affiliate' => $query->where('payee_user_id', $user->id),
+    };
+
+    $distributions = $query->get();
+
+    // Use CommissionRuleValidator::calculateAdminProfit for aggregation logic
+    // ... aggregate by role ...
+
+    return response()->json(['success' => true, 'data' => $summary]);
+}
+```
+
+---
+
+## BAGIAN 8: TUGAS 6 — Weekly PDF Report Command
+
+```php
+// app/Console/Commands/GenerateWeeklyReportCommand.php
+
+// Schedule: every Monday at 08:00
+// php artisan reports:generate-weekly
+
+public function handle(): void
+{
+    $weekStart = now()->startOfWeek()->toDateString();
+    $weekEnd   = now()->endOfWeek()->toDateString();
+
+    $report = WeeklyReport::firstOrCreate(
+        ['week_start' => $weekStart, 'week_end' => $weekEnd],
+        ['status' => 'pending']
+    );
+
+    try {
+        // Gather data
+        $data = $this->revenueService->getSummaryForPeriod($weekStart, $weekEnd);
+
+        // Generate PDF using DomPDF
+        $pdf = PDF::loadView('reports.weekly', ['data' => $data, 'period' => compact('weekStart', 'weekEnd')]);
+        
+        $filename = "weekly_report_{$weekStart}_{$weekEnd}.pdf";
+        $path = "reports/{$filename}";
+        Storage::disk('local')->put($path, $pdf->output());
+
+        $report->update([
+            'file_path'    => $path,
+            'file_size_kb' => (int)(Storage::disk('local')->size($path) / 1024),
+            'generated_at' => now(),
+            'status'       => 'generated',
+        ]);
+
+        $this->info("Weekly report generated: {$filename}");
+    } catch (\Throwable $e) {
+        $report->update(['status' => 'failed']);
+        $this->error("Failed to generate report: {$e->getMessage()}");
+        throw $e;
+    }
+}
+```
+
+Register in `routes/console.php`:
+```php
+Schedule::command('reports:generate-weekly')->weeklyOn(1, '08:00');
+Schedule::command('exchange-rates:update')->dailyAt('01:00');
+```
+
+---
+
+## BAGIAN 9: TUGAS 7 — Tests
+
+Buat test untuk:
+
+```bash
+php artisan make:test PostbackControllerTest
+php artisan make:test RevenueDistributionServiceTest
+php artisan make:test CommissionRuleControllerTest
+```
+
+**Minimum test cases:**
+1. `PostbackControllerTest::invalid_secret_returns_400`
+2. `PostbackControllerTest::valid_postback_creates_log_and_distributions`
+3. `RevenueDistributionServiceTest::percentage_rules_distribute_correctly`
+4. `RevenueDistributionServiceTest::eur_currency_skips_conversion`
+5. `CommissionRuleControllerTest::cannot_exceed_100_percent_total`
+6. `CommissionRuleControllerTest::update_rule_validates_against_others`
+
+---
+
+## BAGIAN 10: Deliverables (Checklist)
+
+Kirimkan ke Orchestrator Agent untuk direview:
+
+- [ ] Laravel project configured (`.env`, Sanctum, CORS)
+- [ ] `PostbackController` + routing di `web.php`
+- [ ] `ExchangeRateService` (convertToEur + fetchAndStoreRate)
+- [ ] `RevenueDistributionService` (distribute method)
+- [ ] `UpdateExchangeRatesCommand` (scheduled daily)
+- [ ] `AuthController` (login, logout)
+- [ ] `RequireRole` middleware
+- [ ] `routes/api.php` complete routing
+- [ ] Controllers: `UserController`, `AffiliateAccountController`, `TrackingCodeController`, `CommissionRuleController`, `RevenueController`
+- [ ] `GenerateWeeklyReportCommand` + Blade template
+- [ ] Test files (minimum 6 test cases)
+
+---
+
+## BAGIAN 11: Pertanyaan yang Perlu Dikonfirmasi ke Orchestrator
+
+Sebelum finalisasi, lapor ke Orchestrator jika ada keputusan yang perlu dikonfirmasi:
+
+1. **Sisa distribusi:** Apakah remainder otomatis ke admin (jika commission rules total < 100%), atau sistem harus enforce total = 100%?
+2. **Multi-admin:** Jika ada >1 admin, apakah remainder dibagi rata atau ke admin tertentu?
+3. **Postback queue:** Apakah distribusi diproses synchronously (dalam satu request) atau via queue (async)? Untuk volume tinggi, queue lebih aman.

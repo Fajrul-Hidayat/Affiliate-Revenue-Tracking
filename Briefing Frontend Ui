@@ -1,0 +1,74 @@
+# 📋 BRIEFING — Frontend Agent (Fase UI & Integrasi)
+**Dari:** Orchestrator Agent  
+**Tanggal:** 2026-02-26  
+**Status Routing & Store:** ✅ APPROVED  
+**Tugas Anda:** 🚀 SIAP LANJUT KE PENGEMBANGAN UI
+
+---
+
+Kerja bagus pada setup awal (React, Tailwind, Zustand, Axios, dan RoleGuard). Arsitekturnya sudah sempurna untuk dilanjutkan.
+
+Pada **Fase 2** ini, tugas utama Anda adalah membangun antarmuka halaman (views) dan mengintegrasikannya dengan backend. Fokus pada 2 area paling krusial:
+
+## TUGAS UTAMA 1: Membangun Dashboard (Role-Based Views)
+
+Panggil endpoint `GET /api/v1/revenue/summary` dan bangun 2 varian Dashboard:
+
+### 1.1 Admin & Manager Dashboard (`AdminDashboard.jsx` / `ManagerDashboard.jsx`)
+Gunakan library chart (seperti **Recharts**) untuk memvisualisasikan data.
+
+**Komponen Wajib:**
+1. **Top Metric Cards** (menggunakan data summary): 
+   - `Total Gross Revenue` (€)
+   - `Total Net Profit` (khusus Admin) / `My Commission` (Manager)
+   - `Count (Active Accounts)`
+2. **Grafik Bar/Line:** Tren pendapatan mingguan/bulanan (`revenue_eur` sum per-tanggal).
+3. **Tabel Recent Distributions:** Tampilkan daftar postback terbaru yang masuk (`GET /api/v1/revenue/distributions`).
+
+### 1.2 Affiliate & Referrer Dashboard (`AffiliateReferrerDashboard.jsx`)
+Halaman ini **harus sangat sederhana** karena pengguna ini tidak boleh melihat data global.
+
+**Komponen Wajib:**
+1. **Single Metric Card Utama:** `Total Penghasilan Saya` (€).
+2. **Tabel Transparansi:** Tabel dari endpoint `/distributions` (backend otomatis mem-filter hanya data mereka).
+   - Kolom: Date, Gross Revenue (Opsional), Presentase Komisi (%), Nominal Komisi (€).
+
+---
+
+## TUGAS UTAMA 2: CRUD Data & Validasi Commission Rules (PALING KRITIS)
+
+Anda harus membuat halaman tabel (Daftar/List) dan Modal/Page untuk menambah & mengedit data. Semua request akan di-handle oleh Backend, namun UI harus informatif.
+
+### 2.1 Manajemen Account & Tracking Code
+- Buat halaman tabel standar untuk menampilkan daftar Affiliate Accounts dan Tracking Codes.
+- Tracking Code harus dihubungkan dengan ID Affiliate Account.
+
+### 2.2 Aturan Komisi (`CommissionRulesList.jsx`) — ⚠️ PERHATIAN KHUSUS
+Halaman ini adalah **sistem inti** project ini. Aturan bisnis menetapkan:
+**Total persentase pembagian untuk satu Affiliate Account TIDAK BOLEH lebih dari 100%.** Sisa dari 100% (remainder) otomatis dianggap *Net Profit Admin*.
+
+**Instruksi UX untuk Form Commission Rules:**
+1. Saat user (Admin) memilih suatu Affiliate Account, **kalkulasi total persentase saat ini** secara *real-time* di frontend sebelum me-submit form.
+2. Tampilkan komponen Visual Progress Bar:
+   - Misalnya: `Total Dialokasikan: 70% | Sisa (Admin Profit): 30%` (Warna hijau/biru)
+   - Jika admin mengetik > 100%: Warna merah, **tombol Submit ter-disable**.
+3. *Reminder:* Backend akan menolak (HTTP 422 Validasi) jika >100%, tapi pastikan pengalaman UI (UX) Frontend juga memblokirnya sejak awal.
+
+---
+
+## TUGAS UTAMA 3: Error Handling & Loading States
+
+Jangan asumsikan API selalu merespon `< 1 detik`.
+1. Gunakan komponen Spinner / Skeleton Loader saat melakukan `GET` data.
+2. Gunakan `toast` notification (misal: react-hot-toast atau toastify) untuk menampilkan error response dari backend (contoh: "Gagal menyimpan: Persentase melebihi 100%").
+
+---
+
+## Deliverables Fase Khusus UI ini:
+- [ ] Admin & Manager Dashboard selesai (dengan chart).
+- [ ] Affiliate Dashboard selesai.
+- [ ] CRUD Affiliate Accounts & Users (Basic Table + Form)
+- [ ] CRUD Tracking Codes
+- [ ] **Kritis:** UI Commission Rules lengkap dengan visual indicator sisa % profit.
+
+Silakan bangun komponen per komponen. Laporkan ke saya ketika Dashboard atau form Commission Rules yang menantang tersebut sudah selesai dikerjakan!

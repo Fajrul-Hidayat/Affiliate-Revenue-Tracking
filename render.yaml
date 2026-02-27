@@ -1,0 +1,90 @@
+services:
+  # ─── Laravel API Backend (Docker) ────────────────────────────────────────
+  - type: web
+    name: affiliate-api
+    env: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /up
+    envVars:
+      - key: APP_NAME
+        value: "Affiliate Revenue Tracker"
+      - key: APP_ENV
+        value: production
+      - key: APP_DEBUG
+        value: false
+      - key: APP_KEY
+        generateValue: true
+      - key: APP_URL
+        fromService:
+          type: web
+          name: affiliate-api
+          property: host
+          format: https
+      - key: DB_CONNECTION
+        value: pgsql
+      - key: DATABASE_URL
+        fromDatabase:
+          name: affiliate-db
+          property: connectionString
+      - key: CACHE_STORE
+        value: database
+      - key: QUEUE_CONNECTION
+        value: sync
+      - key: SESSION_DRIVER
+        value: cookie
+      - key: BROADCAST_CONNECTION
+        value: log
+      - key: FILESYSTEM_DISK
+        value: local
+      - key: MAIL_MAILER
+        value: smtp
+      - key: MAIL_HOST
+        value: sandbox.smtp.mailtrap.io
+      - key: MAIL_PORT
+        value: 2525
+      - key: MAIL_USERNAME
+        value: 10c028a28744c6
+      - key: MAIL_PASSWORD
+        value: 533bd3916a62ea
+      - key: MAIL_ENCRYPTION
+        value: tls
+      - key: MAIL_FROM_ADDRESS
+        value: "noreply@affiliate-revenue-tracker.com"
+      - key: MAIL_FROM_NAME
+        value: "Affiliate Revenue Tracker"
+      - key: POSTBACK_SECRET
+        value: render_postback_secret_2024
+      - key: POSTBACK_USE_HMAC
+        value: false
+      - key: POSTBACK_ALLOWED_IPS
+        value: ""
+      - key: EXCHANGE_RATE_API_KEY
+        value: your_exchange_rate_api_key
+      - key: EXCHANGE_RATE_BASE_URL
+        value: https://openexchangerates.org/api
+      - key: SANCTUM_STATEFUL_DOMAINS
+        value: affiliate-revenue-tracking.onrender.com
+      - key: FRONTEND_URL
+        value: https://affiliate-revenue-tracking.onrender.com
+
+  # ─── React Frontend (Static Site) ────────────────────────────────────────
+  - type: web
+    name: affiliate-frontend
+    runtime: static
+    buildCommand: cd frontend && npm ci && npm run build
+    staticPublishPath: frontend/dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: VITE_API_URL
+        value: https://affiliate-api.onrender.com/api/v1
+
+# ─── PostgreSQL Database ─────────────────────────────────────────────────────
+databases:
+  - name: affiliate-db
+    plan: free
+    databaseName: affiliate_tracker
+    user: affiliate_user
