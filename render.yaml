@@ -23,10 +23,18 @@ services:
           format: https
       - key: DB_CONNECTION
         value: pgsql
-      - key: DATABASE_URL
-        fromDatabase:
-          name: affiliate-db
-          property: connectionString
+      - key: DB_HOST
+        value: ep-autumn-mouse-a11hgoow-pooler.ap-southeast-1.aws.neon.tech
+      - key: DB_PORT
+        value: 5432
+      - key: DB_DATABASE
+        value: affiliate_tracker
+      - key: DB_USERNAME
+        value: neondb_owner
+      - key: DB_PASSWORD
+        value: npg_AoTZIk5anQi6
+      - key: DB_SSLMODE
+        value: require
       - key: CACHE_STORE
         value: database
       - key: QUEUE_CONNECTION
